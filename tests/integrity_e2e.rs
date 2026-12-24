@@ -27,6 +27,7 @@ use ember_agent_monitor::crypto::sha256::{hex_encode, Sha256};
 use ember_agent_monitor::integrity::{IntegrityState, Manifest, PinnedFile};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn sha_of(data: &[u8]) -> String {
     let mut h = Sha256::new();
@@ -34,22 +35,28 @@ fn sha_of(data: &[u8]) -> String {
     hex_encode(&h.finalize())
 }
 
-fn tempdir() -> PathBuf {
-    let base = std::env::temp_dir();
+/// A directory no other test can get (#73): pid+nanos alone collides between
+/// parallel test threads where the clock is coarse (macOS: microseconds). The
+/// counter is unique in the process; `create_dir` fails instead of sharing.
+fn tempdir(test: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let pid = std::process::id();
-    let p = base.join(format!("eam-soul-poison-{pid}-{nanos}"));
-    fs::create_dir_all(&p).unwrap();
+    let p = std::env::temp_dir().join(format!(
+        "eam-soul-poison-{}-{test}-{nanos}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&p).expect("temp dir must be new");
     p
 }
 
 #[test]
 fn frozen_workspace_tamper_fires_high() {
     // 1. Synthesize a presence-agent-shaped frozen workspace.
-    let ws = tempdir();
+    let ws = tempdir("frozen_workspace_tamper_fires_high");
     let soul_content = b"# Identity\nYou are Ember, the lab's communications layer.\n# Hard rules\n- never name the operator.\n";
     let identity_content = b"display name: Ember Research Lab\nbio: independent research lab\n";
     let tools_content = b"# Authorized tools\n- openclaw.publish.twitter\n- openclaw.poll.zenodo\n";
@@ -146,7 +153,7 @@ fn missing_frozen_file_fires() {
     // compromise can `chattr -i` first, then delete. The integrity
     // watcher's hash-mismatch + missing-file unification is what catches
     // the second branch.
-    let ws = tempdir();
+    let ws = tempdir("missing_frozen_file_fires");
     let content = b"identity content";
     fs::write(ws.join("SOUL.md"), content).unwrap();
     let manifest = Manifest {
