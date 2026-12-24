@@ -17,6 +17,9 @@ in [`threat-intel/CHANGELOG.md`](threat-intel/CHANGELOG.md).
   freshly downloaded model list) drops deprecated models before sending any request. `tests/harness_e2e.rs` now sets
   `OPENCODE_DISABLE_MODELS_FETCH=1`, and a run that never reaches the upstream fails with a message naming this cause. Test-only.
 
+### Fixed
+- `finalize-idle`: a record lost to a machine crash (a run of zero bytes at the start of a log line) no longer makes its session unfinalizable for good. The session is finalized without the lost record, the gap is written once as a `journal_gap` finding in the integrity findings log, and only the run that first sees it exits non-zero. A zero byte anywhere else, or any other line that does not parse, is still an error; `store::log::read_all` still refuses a gap (#87).
+
 ### Changed
 - Public-repo cleanup: commercial-split text removed from the design docs, the lab's own dogfood setup moved to `docs/dogfood.md`, `Cargo.toml` `readme` now points at `README.md`, and `.claude/settings.json` (plugin enablement only) removed. README status line and quick start corrected (pre-release; `status` checks the default port only). No code behaviour change.
 
