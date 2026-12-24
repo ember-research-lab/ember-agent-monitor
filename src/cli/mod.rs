@@ -467,9 +467,10 @@ fn cmd_finalize_session(args: Vec<String>) -> Result<u8, String> {
     }
     let session_id = session_id.ok_or("finalize-session requires <session_id>")?;
     // the log is opened by the sanitised id: an id in any other form would name one session and read another
-    if !session_id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    if session_id.is_empty()
+        || !session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         return Err(format!(
             "finalize-session: {session_id:?} is not a session id the monitor writes"
@@ -540,7 +541,7 @@ fn cmd_finalize_idle(args: Vec<String>) -> Result<u8, String> {
         // `finalize_one` opens the log by the SANITISED id: a file whose name is not already in that form
         // would be finalized from another session's log (`a.b.jsonl` read as `a_b.jsonl`), and its
         // summary is looked up under that other name too. So this is checked first, whether or not it is quiet or stale.
-        if store.session_log_path(sid) != path {
+        if sid.is_empty() || store.session_log_path(sid) != path {
             failed += 1;
             eprintln!(
                 "ember-agent: finalize-idle — {sid}: not a session log name the monitor writes (it would be read as {}); not finalized",
