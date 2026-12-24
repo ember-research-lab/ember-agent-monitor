@@ -8,6 +8,11 @@ in [`threat-intel/CHANGELOG.md`](threat-intel/CHANGELOG.md).
 
 ## [Unreleased]
 
+### Fixed (#89)
+- **OpenCode e2e tests failed on every run.** models.dev marked `claude-opus-4-5` deprecated, and OpenCode (pinned binary, but a
+  freshly downloaded model list) drops deprecated models before sending any request. `tests/harness_e2e.rs` now sets
+  `OPENCODE_DISABLE_MODELS_FETCH=1`, and a run that never reaches the upstream fails with a message naming this cause. Test-only.
+
 ### Changed
 - Public-repo cleanup: commercial-split text removed from the design docs, the lab's own dogfood setup moved to `docs/dogfood.md`, `Cargo.toml` `readme` now points at `README.md`, and `.claude/settings.json` (plugin enablement only) removed. README status line and quick start corrected (pre-release; `status` checks the default port only). No code behaviour change.
 

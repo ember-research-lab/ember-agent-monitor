@@ -81,6 +81,10 @@ fn run_opencode(tag: &str, base: &str) -> ClaudeRun {
             ("XDG_DATA_HOME", "{HOME}/xdg/data"),
             ("XDG_CACHE_HOME", "{HOME}/xdg/cache"),
             ("XDG_STATE_HOME", "{HOME}/xdg/state"),
+            // Pin the model catalog to the one built into the pinned binary. A
+            // fresh HOME otherwise downloads today's models.dev list, and
+            // OpenCode drops models it marks `deprecated` (#89).
+            ("OPENCODE_DISABLE_MODELS_FETCH", "1"),
         ],
         &[("cwd/opencode.json", &cfg)],
     )
@@ -123,6 +127,20 @@ fn failed_not_fake_ok(run: &ClaudeRun, what: &str) {
     assert!(
         format!("{}{}", run.stdout, run.stderr).contains(SENTINEL),
         "{what}: upstream error text not surfaced\nstdout: {}\nstderr: {}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+/// OpenCode reports a failure before its first request only as "Unexpected
+/// server error", so name the known causes here.
+fn opencode_reached_upstream(seen: &[Seen], run: &ClaudeRun) {
+    assert!(
+        !seen.is_empty(),
+        "opencode never reached the upstream: it failed before its first request. Known cause (#89): \
+         `anthropic/claude-opus-4-5` missing from its model catalog (`ProviderModelNotFoundError`; a \
+         models.dev fetch that OPENCODE_DISABLE_MODELS_FETCH=1 should prevent). Re-run `opencode run` \
+         with `--print-logs` for the error.\nstdout: {}\nstderr: {}",
         run.stdout,
         run.stderr
     );
@@ -192,6 +210,7 @@ fn opencode_run_answers_ok_through_proxy() {
     let up = spawn_upstream();
     let proxy = start_proxy("opencode-ok", InterventionMode::Observe, &up.url);
     let run = run_opencode("ok", &proxy.base_url());
+    opencode_reached_upstream(&up.seen.lock().unwrap(), &run);
     answered_ok(&run, "opencode");
     anthropic_wire(&up.seen.lock().unwrap(), "claude-opus-4-5");
 }
@@ -204,11 +223,8 @@ fn opencode_run_upstream_400_is_a_failure_not_a_fake_ok() {
     let up = spawn_upstream_status(400);
     let proxy = start_proxy("opencode-400", InterventionMode::Observe, &up.url);
     let run = run_opencode("400", &proxy.base_url());
+    opencode_reached_upstream(&up.seen.lock().unwrap(), &run);
     failed_not_fake_ok(&run, "opencode");
-    assert!(
-        !up.seen.lock().unwrap().is_empty(),
-        "never reached upstream"
-    );
 }
 
 #[test]
