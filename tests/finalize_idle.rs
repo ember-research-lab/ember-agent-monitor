@@ -267,3 +267,27 @@ fn finalize_session_refuses_an_id_the_monitor_does_not_write() {
     assert!(!dir.join("sessions/a_b.summary.json").exists());
     assert!(!dir.join("findings/__integrity__.jsonl").exists());
 }
+
+#[test]
+fn an_empty_session_id_is_refused() {
+    let dir = fresh("empty-id");
+    std::fs::write(dir.join("sessions/.jsonl"), format!("{EV}\n")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ember-agent"))
+        .args(["finalize-session", "", "--data-dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let out = Command::new(env!("CARGO_BIN_EXE_ember-agent"))
+        .args(["finalize-idle", "--idle-secs", "0", "--data-dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!dir.join("sessions/.summary.json").exists());
+}

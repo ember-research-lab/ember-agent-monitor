@@ -8,6 +8,9 @@ in [`threat-intel/CHANGELOG.md`](threat-intel/CHANGELOG.md).
 
 ## [Unreleased]
 
+### Fixed
+- `finalize-session` and `finalize-idle` refuse an empty session id (a log named exactly `.jsonl`): it is counted as failed, not finalized.
+
 ### Fixed (#73, #14)
 - **Flaky integrity tests on macOS.** Parallel tests could get the same `pid+nanos` temp dir and read each other's files. Each temp
   dir now also carries the test name and a process-wide counter, and is made with `create_dir` so a collision fails. Test-only.
