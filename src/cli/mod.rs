@@ -466,12 +466,21 @@ fn cmd_finalize_session(args: Vec<String>) -> Result<u8, String> {
         }
     }
     let session_id = session_id.ok_or("finalize-session requires <session_id>")?;
+    // the log is opened by the sanitised id: an id in any other form would name one session and read another
+    if !session_id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "finalize-session: {session_id:?} is not a session id the monitor writes"
+        ));
+    }
     let mut cfg = DaemonConfig::default();
     if let Some(d) = data_dir {
         cfg.data_dir = d;
     }
     let store = crate::store::Store::open(&cfg.data_dir)?;
-    let dest = finalize_one(&store, &session_id)?;
+    let (dest, _) = finalize_one(&store, &session_id)?;
     println!("wrote {}", dest.display());
     Ok(0)
 }
@@ -481,7 +490,10 @@ fn cmd_finalize_session(args: Vec<String>) -> Result<u8, String> {
 /// whose summary is missing or older than the log. Watched Claude Code
 /// sessions never emit `session_end`, so this is what hands them to
 /// ember-persistent. Any per-session failure is printed and makes the exit
-/// code non-zero.
+/// code non-zero. A record lost to a machine crash (a run of zero bytes in
+/// the log, #87) does not stop the session from being finalized: it is
+/// written once as a `journal_gap` finding, and the run that first sees it
+/// exits non-zero so that it is noticed; later runs do not.
 fn cmd_finalize_idle(args: Vec<String>) -> Result<u8, String> {
     let mut cfg = DaemonConfig::default();
     let mut idle_secs: u64 = 600;
@@ -504,7 +516,7 @@ fn cmd_finalize_idle(args: Vec<String>) -> Result<u8, String> {
     let store = crate::store::Store::open(&cfg.data_dir)?;
     let dir = cfg.data_dir.join("sessions");
     let now = std::time::SystemTime::now();
-    let (mut done, mut failed) = (0u32, 0u32);
+    let (mut done, mut failed, mut new_gaps) = (0u32, 0u32, 0u32);
     for entry in std::fs::read_dir(&dir)
         .map_err(|e| format!("read {dir:?}: {e}"))?
         .flatten()
@@ -515,8 +527,27 @@ fn cmd_finalize_idle(args: Vec<String>) -> Result<u8, String> {
             .and_then(|n| n.to_str())
             .and_then(|n| n.strip_suffix(".jsonl"))
         else {
+            // a `.jsonl` whose name is not UTF-8 is a log this cannot name: said, not passed over
+            if path.to_string_lossy().ends_with(".jsonl") {
+                failed += 1;
+                eprintln!(
+                    "ember-agent: finalize-idle — {}: not a session log name the monitor writes; not finalized",
+                    path.display()
+                );
+            }
             continue;
         };
+        // `finalize_one` opens the log by the SANITISED id: a file whose name is not already in that form
+        // would be finalized from another session's log (`a.b.jsonl` read as `a_b.jsonl`), and its
+        // summary is looked up under that other name too. So this is checked first, whether or not it is quiet or stale.
+        if store.session_log_path(sid) != path {
+            failed += 1;
+            eprintln!(
+                "ember-agent: finalize-idle — {sid}: not a session log name the monitor writes (it would be read as {}); not finalized",
+                store.session_log_path(sid).display()
+            );
+            continue;
+        }
         let log_mtime = std::fs::metadata(&path)
             .and_then(|m| m.modified())
             .map_err(|e| format!("stat {path:?}: {e}"))?;
@@ -527,12 +558,16 @@ fn cmd_finalize_idle(args: Vec<String>) -> Result<u8, String> {
             >= idle_secs;
         let summary_mtime = std::fs::metadata(store.summary_path(sid)).and_then(|m| m.modified());
         let stale = match summary_mtime {
-            Ok(t) => t < log_mtime,
+            // not strictly older: a log written in the same clock tick as its summary is read again
+            Ok(t) => t <= log_mtime,
             Err(_) => true,
         };
         if quiet && stale {
             match finalize_one(&store, sid) {
-                Ok(_) => done += 1,
+                Ok((_, new)) => {
+                    done += 1;
+                    new_gaps += new;
+                }
                 Err(e) => {
                     failed += 1;
                     eprintln!("ember-agent: finalize-idle — {sid}: {e}");
@@ -540,11 +575,59 @@ fn cmd_finalize_idle(args: Vec<String>) -> Result<u8, String> {
             }
         }
     }
-    println!("finalize-idle: {done} finalized, {failed} failed");
-    Ok(if failed == 0 { 0 } else { 1 })
+    println!("finalize-idle: {done} finalized, {failed} failed, {new_gaps} new journal gaps");
+    Ok(if failed == 0 && new_gaps == 0 { 0 } else { 1 })
 }
 
-fn finalize_one(store: &crate::store::Store, session_id: &str) -> Result<PathBuf, String> {
+/// Write the gap as a `journal_gap` finding in the integrity findings log,
+/// unless that log already holds it. True when it was written now. Unlike
+/// `integrity::append_finding` this reports a failed write: a gap that is
+/// not on record must not pass as seen.
+fn record_gap(
+    data_dir: &std::path::Path,
+    session_id: &str,
+    gap: &crate::store::log::Gap,
+) -> Result<bool, String> {
+    use std::io::Write;
+    let rationale = format!(
+        "journal gap in session {session_id}: {} zero bytes at line {} (a record lost to a crash)",
+        gap.zero_bytes, gap.line
+    );
+    let finding = crate::detect::Finding {
+        finding_type: "journal_gap".into(),
+        scope: crate::detect::FindingScope::Static,
+        severity: crate::types::Severity::Medium,
+        session_id: crate::integrity::INTEGRITY_SESSION_ID.into(),
+        event_id: None,
+        tool: None,
+        argument: Some(session_id.to_string()),
+        matched_value: None,
+        pattern: None,
+        trust_zone: None,
+        rationale,
+        score: crate::types::Severity::Medium.weight(),
+    };
+    let line = finding.to_jsonl();
+    let dir = data_dir.join("findings");
+    let path = dir.join(format!("{}.jsonl", crate::integrity::INTEGRITY_SESSION_ID));
+    match std::fs::read_to_string(&path) {
+        Ok(have) if have.lines().any(|l| l == line.trim_end()) => return Ok(false),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    f.write_all(line.as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(true)
+}
+
+fn finalize_one(store: &crate::store::Store, session_id: &str) -> Result<(PathBuf, u32), String> {
     let session_id = session_id.to_string();
     let log_path = store.session_log_path(&session_id);
     if !log_path.exists() {
@@ -558,7 +641,22 @@ fn finalize_one(store: &crate::store::Store, session_id: &str) -> Result<PathBuf
         )));
     }
     // Replay events into a graph, run detection, build + write the summary.
-    let events = crate::store::log::read_all(&log_path)?;
+    // A record lost to a crash does not make the rest of the session unreadable (#87).
+    let (events, gaps) = crate::store::log::read_all_with_gaps(&log_path)?;
+    // Each gap goes on record BEFORE the summary is written: the summary is what marks the session as done,
+    // and a gap that could not be recorded must be met again by the next run.
+    let mut new_gaps = 0u32;
+    for g in &gaps {
+        let new = record_gap(store.base_dir(), &session_id, g)
+            .map_err(|e| format!("journal gap not recorded: {e}"))?;
+        if new {
+            new_gaps += 1;
+            eprintln!(
+                "ember-agent: {session_id}: journal gap: {} zero bytes at line {} (a record lost to a crash); finalized without it",
+                g.zero_bytes, g.line
+            );
+        }
+    }
     let mut graph = crate::graph::SessionGraph::default();
     for ev in events.iter().cloned() {
         graph.ingest(ev);
@@ -611,7 +709,7 @@ fn finalize_one(store: &crate::store::Store, session_id: &str) -> Result<PathBuf
     }
     let dest = store.summary_path(&session_id);
     summary.save(&dest)?;
-    Ok(dest)
+    Ok((dest, new_gaps))
 }
 
 fn normalized_heat_envelope(
