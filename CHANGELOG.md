@@ -8,6 +8,10 @@ in [`threat-intel/CHANGELOG.md`](threat-intel/CHANGELOG.md).
 
 ## [Unreleased]
 
+### Fixed (#73, #14)
+- **Flaky integrity tests on macOS.** Parallel tests could get the same `pid+nanos` temp dir and read each other's files. Each temp
+  dir now also carries the test name and a process-wide counter, and is made with `create_dir` so a collision fails. Test-only.
+
 ### Fixed (#89)
 - **OpenCode e2e tests failed on every run.** models.dev marked `claude-opus-4-5` deprecated, and OpenCode (pinned binary, but a
   freshly downloaded model list) drops deprecated models before sending any request. `tests/harness_e2e.rs` now sets

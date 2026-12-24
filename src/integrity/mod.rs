@@ -374,6 +374,7 @@ pub fn append_finding(data_dir: &Path, finding: &Finding) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn write_manifest(dir: &Path, manifest: &str) -> PathBuf {
         let p = dir.join("manifest.json");
@@ -389,7 +390,7 @@ mod tests {
 
     #[test]
     fn manifest_roundtrip_minimal() {
-        let tmp = tempdir();
+        let tmp = tempdir("manifest_roundtrip_minimal");
         let target = tmp.join("file.txt");
         fs::write(&target, b"hello").unwrap();
         let sha = sha_of(b"hello");
@@ -407,7 +408,7 @@ mod tests {
 
     #[test]
     fn manifest_rejects_unsupported_version() {
-        let tmp = tempdir();
+        let tmp = tempdir("manifest_rejects_unsupported_version");
         let mp = write_manifest(&tmp, "{\"version\":2,\"files\":[]}");
         let err = Manifest::load(&mp).unwrap_err();
         assert!(err.contains("unsupported manifest version"), "{err}");
@@ -415,7 +416,7 @@ mod tests {
 
     #[test]
     fn manifest_rejects_empty_files() {
-        let tmp = tempdir();
+        let tmp = tempdir("manifest_rejects_empty_files");
         let mp = write_manifest(&tmp, "{\"version\":1,\"files\":[]}");
         let err = Manifest::load(&mp).unwrap_err();
         assert!(err.contains("zero files"), "{err}");
@@ -423,7 +424,7 @@ mod tests {
 
     #[test]
     fn manifest_rejects_short_sha() {
-        let tmp = tempdir();
+        let tmp = tempdir("manifest_rejects_short_sha");
         let mp = write_manifest(
             &tmp,
             "{\"version\":1,\"files\":[{\"path\":\"/tmp/x\",\"sha256\":\"deadbeef\"}]}",
@@ -434,7 +435,7 @@ mod tests {
 
     #[test]
     fn integrity_state_clean_file_emits_no_finding() {
-        let tmp = tempdir();
+        let tmp = tempdir("integrity_state_clean_file_emits_no_finding");
         let target = tmp.join("clean.md");
         fs::write(&target, b"frozen content").unwrap();
         let manifest = Manifest {
@@ -450,7 +451,7 @@ mod tests {
 
     #[test]
     fn integrity_state_modified_file_fires_high() {
-        let tmp = tempdir();
+        let tmp = tempdir("integrity_state_modified_file_fires_high");
         let target = tmp.join("tampered.md");
         // Use clearly different lengths so the stat fast-path detects the
         // change even on filesystems with coarse (1 s) mtime resolution.
@@ -474,7 +475,7 @@ mod tests {
 
     #[test]
     fn integrity_state_force_rehash_catches_size_preserving_tamper() {
-        let tmp = tempdir();
+        let tmp = tempdir("integrity_state_force_rehash_catches_size_preserving_tamper");
         let target = tmp.join("size_preserving.md");
         fs::write(&target, b"AAAAAAAA").unwrap();
         let manifest = Manifest {
@@ -511,16 +512,21 @@ mod tests {
         assert!(findings[0].rationale.contains("unreadable"));
     }
 
-    /// Tiny helper: get a unique temp dir without pulling in `tempfile`.
-    fn tempdir() -> PathBuf {
-        let base = std::env::temp_dir();
+    /// A directory no other test can get (#73): pid+nanos alone collides between
+    /// parallel test threads where the clock is coarse (macOS: microseconds). The
+    /// counter is unique in the process; `create_dir` fails instead of sharing.
+    fn tempdir(test: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let pid = std::process::id();
-        let p = base.join(format!("ember-integrity-test-{pid}-{nanos}"));
-        fs::create_dir_all(&p).unwrap();
+        let p = std::env::temp_dir().join(format!(
+            "ember-integrity-test-{}-{test}-{nanos}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&p).expect("temp dir must be new");
         p
     }
 }
